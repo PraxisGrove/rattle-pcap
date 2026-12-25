@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-pcap`: Pure-Rattle Libpcap (`.pcap`) & PCAPNG Packet Capture Codec + IPv4/TCP/UDP Dissector.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Standard Libpcap (`.pcap`, magic `0xa1b2c3d4` µs & `0xa1b23c4d` ns) encoder and decoder
+//! - PCAPNG Section Header Block (`SHB`), Interface Description Block (`IDB`), and Enhanced Packet Block (`EPB`)
+//! - Lightweight Ethernet + IPv4 + TCP/UDP packet header dissector (`dissect_ipv4_packet`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+pub const PCAP_MAGIC_USEC: u32 = 0xa1b2_c3d4;
+pub const PCAP_MAGIC_NSEC: u32 = 0xa1b2_3c4d;
+pub const LINKTYPE_ETHERNET: u32 = 1;
+pub const LINKTYPE_RAW_IPV4: u32 = 101;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcapPacket {
+    pub ts_sec: u32,
+    pub ts_subsec: u32,
+    pub orig_len: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcapCapture {
+    pub nanosecond: bool,
+    pub snaplen: u32,
+    pub linktype: u32,
+    pub packets: Vec<PcapPacket>,
+}
+
+impl PcapCapture {
+    pub fn new(linktype: u32, nanosecond: bool) -> PcapCapture {
+        PcapCapture {
+            nanosecond,
+            snaplen: 65535,
+            linktype,
+            packets: Vec::new(),
+        }
+    }
+
+    pub fn push_packet(&mut self, ts_sec: u32, ts_subsec: u32, data: Vec<u8>) {
+        let orig_len = data.len() as u32;
+        self.packets.push(PcapPacket {
+            ts_sec,
+            ts_subsec,
+            orig_len,
+            data,
+        });
+    }
+
+    /// Encodes as a standard little-endian Libpcap (`.pcap`) file.
+    pub fn encode_pcap(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let magic = if self.nanosecond { PCAP_MAGIC_NSEC } else { PCAP_MAGIC_USEC };
+        out.extend_from_slice(&magic.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes()); // major
+        out.extend_from_slice(&4u16.to_le_bytes()); // minor
+        out.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+        out.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+        out.extend_from_slice(&self.snaplen.to_le_bytes());
+        out.extend_from_slice(&self.linktype.to_le_bytes());
+
+        for p in &self.packets {
+            out.extend_from_slice(&p.ts_sec.to_le_bytes());
+            out.extend_from_slice(&p.ts_subsec.to_le_bytes());
+            out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&p.orig_len.to_le_bytes());
+            out.extend_from_slice(&p.data);
+        }
+        out
+    }
+
+    /// Decodes a little-endian Libpcap (`.pcap`) byte stream.
+    pub fn decode_pcap(bytes: &[u8]) -> Option<PcapCapture> {
+        if bytes.len() < 24 {
+            return None;
+        }
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let nanosecond = match magic {
+            PCAP_MAGIC_USEC => false,
+            PCAP_MAGIC_NSEC => true,
+            _ => return None,
+        };
+        let snaplen = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let linktype = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+
+        let mut packets = Vec::new();
+        let mut off = 24usize;
+        while off + 16 <= bytes.len() {
+            let ts_sec = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            let ts_subsec = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+            let incl_len = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]) as usize;
+            let orig_len = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]]);
+            off += 16;
+            if off + incl_len > bytes.len() {
+                return None;
+            }
+            packets.push(PcapPacket {
+                ts_sec,
+                ts_subsec,
+                orig_len,
+                data: bytes[off..off + incl_len].to_vec(),
+            });
+            off += incl_len;
+        }
+        Some(PcapCapture {
+            nanosecond,
+            snaplen,
+            linktype,
+            packets,
+        })
+    }
+
+    /// Encodes as a minimal valid PCAPNG (`SHB` + `IDB` + `EPB` blocks).
+    pub fn encode_pcapng(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Section Header Block (28 bytes)
+        out.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+        out.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes()); // byte-order magic
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(-1i64).to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+
+        // Interface Description Block (20 bytes)
+        out.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        out.extend_from_slice(&20u32.to_le_bytes());
+        out.extend_from_slice(&(self.linktype as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.snaplen.to_le_bytes());
+        out.extend_from_slice(&20u32.to_le_bytes());
+
+        // Enhanced Packet Blocks
+        for p in &self.packets {
+            let padded_len = (p.data.len() + 3) & !3;
+            let blk_len = (32 + padded_len) as u32;
+            let ts = (p.ts_sec as u64) * 1_000_000 + (p.ts_subsec as u64);
+            out.extend_from_slice(&0x0000_0006u32.to_le_bytes());
+            out.extend_from_slice(&blk_len.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // interface_id
+            out.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
+            out.extend_from_slice(&(ts as u32).to_le_bytes());
+            out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&p.orig_len.to_le_bytes());
+            out.extend_from_slice(&p.data);
+            for _ in 0..(padded_len - p.data.len()) {
+                out.push(0);
+            }
+            out.extend_from_slice(&blk_len.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Dissected IPv4 + L4 (TCP/UDP) 5-tuple summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTuple4 {
+    pub protocol: u8,
+    pub src_ip: [u8; 4],
+    pub dst_ip: [u8; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+/// Dissects a raw IPv4 TCP/UDP packet into its 5-tuple.
+pub fn dissect_ipv4_packet(ip: &[u8]) -> Option<FlowTuple4> {
+    if ip.len() < 20 || (ip[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((ip[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || ip.len() < ihl + 4 {
+        return None;
+    }
+    let protocol = ip[9];
+    let src_ip = [ip[12], ip[13], ip[14], ip[15]];
+    let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+    let src_port = u16::from_be_bytes([ip[ihl], ip[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([ip[ihl + 2], ip[ihl + 3]]);
+    Some(FlowTuple4 {
+        protocol,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcap_pcapng_roundtrip_and_ipv4_tcp_dissection() {
+        let mut pkt = vec![0u8; 24];
+        pkt[0] = 0x45; // IPv4, IHL=5 (20 bytes)
+        pkt[9] = 6;    // TCP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 9]);
+        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+
+        let mut cap = PcapCapture::new(LINKTYPE_RAW_IPV4, false);
+        cap.push_packet(1_760_000_000, 123_456, pkt.clone());
+
+        let wire = cap.encode_pcap();
+        let dec = PcapCapture::decode_pcap(&wire).expect("valid PCAP");
+        assert_eq!(dec, cap);
+
+        let ng = cap.encode_pcapng();
+        assert_eq!(&ng[0..4], &0x0a0d_0d0au32.to_le_bytes());
+
+        let tup = dissect_ipv4_packet(&dec.packets[0].data).unwrap();
+        assert_eq!(tup.protocol, 6);
+        assert_eq!(tup.src_port, 54321);
+        assert_eq!(tup.dst_port, 443);
+        assert_eq!(tup.dst_ip, [198, 51, 100, 9]);
+    }
+}
