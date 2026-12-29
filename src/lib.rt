@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-pcap`: Pure-Rattle Libpcap (`.pcap`) & PCAPNG Packet Capture Codec + IPv4/TCP/UDP Dissector.
+//! `rattle-pcap`: Production-Grade Pure-Rattle Libpcap (`.pcap`) & PCAPNG Codec + L2/L3/L4 Dissector.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Standard Libpcap (`.pcap`, magic `0xa1b2c3d4` µs & `0xa1b23c4d` ns) encoder and decoder
+//! - Standard Libpcap (`.pcap`) little-endian & big-endian encoder/decoder (`0xa1b2c3d4` µs & `0xa1b23c4d` ns)
 //! - PCAPNG Section Header Block (`SHB`), Interface Description Block (`IDB`), and Enhanced Packet Block (`EPB`)
-//! - Lightweight Ethernet + IPv4 + TCP/UDP packet header dissector (`dissect_ipv4_packet`).
+//!   full encoder AND validating decoder (verifying mirrored block lengths & skipping unknown blocks)
+//! - Ethernet II + IEEE 802.1Q / 802.1ad QinQ VLAN dissector (`dissect_ethernet`), RFC 791 IPv4 + checksum
+//!   validator (`dissect_ipv4_packet`, `verify_ipv4_checksum`), and RFC 8200 IPv6 TCP/UDP 5-tuple dissector.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -14,8 +16,12 @@ use std::vec::Vec;
 
 pub const PCAP_MAGIC_USEC: u32 = 0xa1b2_c3d4;
 pub const PCAP_MAGIC_NSEC: u32 = 0xa1b2_3c4d;
+pub const PCAP_MAGIC_USEC_BE: u32 = 0xd4c3_b2a1;
+pub const PCAP_MAGIC_NSEC_BE: u32 = 0x4d3c_b2a1;
+
 pub const LINKTYPE_ETHERNET: u32 = 1;
 pub const LINKTYPE_RAW_IPV4: u32 = 101;
+pub const LINKTYPE_LINUX_SLL: u32 = 113;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcapPacket {
@@ -75,29 +81,60 @@ impl PcapCapture {
         out
     }
 
-    /// Decodes a little-endian Libpcap (`.pcap`) byte stream.
+    /// Encodes as a big-endian (network byte order) Libpcap (`.pcap`) file.
+    pub fn encode_pcap_be(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let magic = if self.nanosecond { PCAP_MAGIC_NSEC } else { PCAP_MAGIC_USEC };
+        out.extend_from_slice(&magic.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&self.snaplen.to_be_bytes());
+        out.extend_from_slice(&self.linktype.to_be_bytes());
+
+        for p in &self.packets {
+            out.extend_from_slice(&p.ts_sec.to_be_bytes());
+            out.extend_from_slice(&p.ts_subsec.to_be_bytes());
+            out.extend_from_slice(&(p.data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&p.orig_len.to_be_bytes());
+            out.extend_from_slice(&p.data);
+        }
+        out
+    }
+
+    /// Decodes a little-endian OR big-endian Libpcap (`.pcap`) byte stream, rejecting truncation.
     pub fn decode_pcap(bytes: &[u8]) -> Option<PcapCapture> {
         if bytes.len() < 24 {
             return None;
         }
-        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let nanosecond = match magic {
-            PCAP_MAGIC_USEC => false,
-            PCAP_MAGIC_NSEC => true,
+        let magic_le = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let (nanosecond, big_endian) = match magic_le {
+            PCAP_MAGIC_USEC => (false, false),
+            PCAP_MAGIC_NSEC => (true, false),
+            PCAP_MAGIC_USEC_BE => (false, true),
+            PCAP_MAGIC_NSEC_BE => (true, true),
             _ => return None,
         };
-        let snaplen = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let linktype = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let rd32 = |off: usize| -> u32 {
+            let arr = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+            if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+        };
+        let snaplen = rd32(16);
+        let linktype = rd32(20);
 
         let mut packets = Vec::new();
         let mut off = 24usize;
-        while off + 16 <= bytes.len() {
-            let ts_sec = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-            let ts_subsec = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
-            let incl_len = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]) as usize;
-            let orig_len = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]]);
+        while off < bytes.len() {
+            if off + 16 > bytes.len() {
+                return None;
+            }
+            let ts_sec = rd32(off);
+            let ts_subsec = rd32(off + 4);
+            let incl_len = rd32(off + 8) as usize;
+            let orig_len = rd32(off + 12);
             off += 16;
-            if off + incl_len > bytes.len() {
+            if off.checked_add(incl_len)? > bytes.len() {
                 return None;
             }
             packets.push(PcapPacket {
@@ -116,7 +153,7 @@ impl PcapCapture {
         })
     }
 
-    /// Encodes as a minimal valid PCAPNG (`SHB` + `IDB` + `EPB` blocks).
+    /// Encodes as a valid PCAPNG (`SHB` + `IDB` + `EPB` blocks) byte stream.
     pub fn encode_pcapng(&self) -> Vec<u8> {
         let mut out = Vec::new();
         // Section Header Block (28 bytes)
@@ -136,7 +173,7 @@ impl PcapCapture {
         out.extend_from_slice(&self.snaplen.to_le_bytes());
         out.extend_from_slice(&20u32.to_le_bytes());
 
-        // Enhanced Packet Blocks
+        // Enhanced Packet Blocks (microsecond resolution)
         for p in &self.packets {
             let padded_len = (p.data.len() + 3) & !3;
             let blk_len = (32 + padded_len) as u32;
@@ -156,6 +193,146 @@ impl PcapCapture {
         }
         out
     }
+
+    /// Decodes a little-endian PCAPNG stream (`SHB` + `IDB` + `EPB`), validating block framing.
+    pub fn decode_pcapng(bytes: &[u8]) -> Option<PcapCapture> {
+        if bytes.len() < 28 {
+            return None;
+        }
+        let rd32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if rd32(0) != 0x0a0d_0d0a {
+            return None;
+        }
+        let mut saw_shb = false;
+        let mut linktype = LINKTYPE_ETHERNET;
+        let mut snaplen = 65535u32;
+        let mut packets = Vec::new();
+        let mut off = 0usize;
+
+        while off < bytes.len() {
+            if off + 12 > bytes.len() {
+                return None;
+            }
+            let btype = rd32(off);
+            let blen = rd32(off + 4) as usize;
+            if blen < 12 || (blen & 3) != 0 || off.checked_add(blen)? > bytes.len() {
+                return None;
+            }
+            let tail_len = rd32(off + blen - 4) as usize;
+            if tail_len != blen {
+                return None;
+            }
+            match btype {
+                0x0a0d_0d0a => {
+                    if blen < 28 || rd32(off + 8) != 0x1a2b_3c4d {
+                        return None;
+                    }
+                    saw_shb = true;
+                }
+                0x0000_0001 => {
+                    if blen < 20 {
+                        return None;
+                    }
+                    linktype = u16::from_le_bytes([bytes[off + 8], bytes[off + 9]]) as u32;
+                    snaplen = rd32(off + 12);
+                }
+                0x0000_0006 => {
+                    if blen < 32 {
+                        return None;
+                    }
+                    let ts_hi = rd32(off + 12) as u64;
+                    let ts_lo = rd32(off + 16) as u64;
+                    let ts = (ts_hi << 32) | ts_lo;
+                    let cap_len = rd32(off + 20) as usize;
+                    let orig_len = rd32(off + 24);
+                    if 28 + cap_len + 4 > blen {
+                        return None;
+                    }
+                    packets.push(PcapPacket {
+                        ts_sec: (ts / 1_000_000) as u32,
+                        ts_subsec: (ts % 1_000_000) as u32,
+                        orig_len,
+                        data: bytes[off + 28..off + 28 + cap_len].to_vec(),
+                    });
+                }
+                _ => {} // Skip optional blocks (ISBs, NRBs, Custom blocks) safely
+            }
+            off += blen;
+        }
+        if !saw_shb {
+            return None;
+        }
+        Some(PcapCapture {
+            nanosecond: false,
+            snaplen,
+            linktype,
+            packets,
+        })
+    }
+
+    /// Returns references to raw IPv4 packets matching destination TCP/UDP `port`.
+    pub fn filter_ipv4_dst_port(&self, port: u16) -> Vec<&PcapPacket> {
+        self.packets
+            .iter()
+            .filter(|p| {
+                let ip_slice = if self.linktype == LINKTYPE_ETHERNET {
+                    dissect_ethernet(&p.data)
+                        .filter(|e| e.ethertype == 0x0800)
+                        .map(|e| e.payload)
+                } else {
+                    Some(p.data.as_slice())
+                };
+                ip_slice
+                    .and_then(dissect_ipv4_packet)
+                    .map(|t| t.dst_port == port)
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+}
+
+/// Dissected Ethernet II frame (with optional 802.1Q / 802.1ad VLAN tags stripped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EthernetFrame<'a> {
+    pub dst_mac: [u8; 6],
+    pub src_mac: [u8; 6],
+    pub vlan_ids: Vec<u16>,
+    pub ethertype: u16,
+    pub payload: &'a [u8],
+}
+
+/// Dissects an Ethernet II frame, unwrapping up to 2 stacked IEEE 802.1Q (`0x8100`) / 802.1ad (`0x88a8`) tags.
+pub fn dissect_ethernet(frame: &[u8]) -> Option<EthernetFrame<'_>> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let mut dst_mac = [0u8; 6];
+    let mut src_mac = [0u8; 6];
+    dst_mac.copy_from_slice(&frame[0..6]);
+    src_mac.copy_from_slice(&frame[6..12]);
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut off = 14usize;
+    let mut vlan_ids = Vec::new();
+    for _ in 0..2 {
+        if ethertype == 0x8100 || ethertype == 0x88a8 {
+            if frame.len() < off + 4 {
+                return None;
+            }
+            let tci = u16::from_be_bytes([frame[off], frame[off + 1]]);
+            vlan_ids.push(tci & 0x0fff);
+            ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+            off += 4;
+        } else {
+            break;
+        }
+    }
+    Some(EthernetFrame {
+        dst_mac,
+        src_mac,
+        vlan_ids,
+        ethertype,
+        payload: &frame[off..],
+    })
 }
 
 /// Dissected IPv4 + L4 (TCP/UDP) 5-tuple summary.
@@ -166,6 +343,46 @@ pub struct FlowTuple4 {
     pub dst_ip: [u8; 4],
     pub src_port: u16,
     pub dst_port: u16,
+}
+
+/// Dissected IPv6 + L4 (TCP/UDP) 5-tuple summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTuple6 {
+    pub next_header: u8,
+    pub src_ip: [u8; 16],
+    pub dst_ip: [u8; 16],
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+/// Computes the RFC 1071 ones'-complement internet checksum over an IPv4 header slice.
+pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i + 1 < hdr.len() {
+        let word = u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
+        sum += word;
+        i += 2;
+    }
+    if i < hdr.len() {
+        sum += (hdr[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Verifies that an IPv4 packet's header checksum evaluates to `0` under RFC 1071.
+pub fn verify_ipv4_checksum(ip: &[u8]) -> bool {
+    if ip.len() < 20 || (ip[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = ((ip[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || ip.len() < ihl {
+        return false;
+    }
+    ipv4_header_checksum(&ip[..ihl]) == 0
 }
 
 /// Dissects a raw IPv4 TCP/UDP packet into its 5-tuple.
@@ -191,34 +408,147 @@ pub fn dissect_ipv4_packet(ip: &[u8]) -> Option<FlowTuple4> {
     })
 }
 
+/// Dissects a raw IPv6 TCP/UDP packet (fixed 40-byte header) into its 5-tuple.
+pub fn dissect_ipv6_packet(ip: &[u8]) -> Option<FlowTuple6> {
+    if ip.len() < 44 || (ip[0] >> 4) != 6 {
+        return None;
+    }
+    let next_header = ip[6];
+    let mut src_ip = [0u8; 16];
+    let mut dst_ip = [0u8; 16];
+    src_ip.copy_from_slice(&ip[8..24]);
+    dst_ip.copy_from_slice(&ip[24..40]);
+    let src_port = u16::from_be_bytes([ip[40], ip[41]]);
+    let dst_port = u16::from_be_bytes([ip[42], ip[43]]);
+    Some(FlowTuple6 {
+        next_header,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn pcap_pcapng_roundtrip_and_ipv4_tcp_dissection() {
+    fn sample_ipv4_tcp(src_port: u16, dst_port: u16) -> Vec<u8> {
         let mut pkt = vec![0u8; 24];
-        pkt[0] = 0x45; // IPv4, IHL=5 (20 bytes)
-        pkt[9] = 6;    // TCP
+        pkt[0] = 0x45; // IPv4, IHL=5
+        pkt[2..4].copy_from_slice(&24u16.to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 6;  // TCP
         pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
         pkt[16..20].copy_from_slice(&[198, 51, 100, 9]);
-        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes());
-        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        let csum = ipv4_header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn pcap_pcapng_roundtrip_and_ipv4_tcp_dissection() {
+        let pkt = sample_ipv4_tcp(54321, 443);
+        assert!(verify_ipv4_checksum(&pkt));
 
         let mut cap = PcapCapture::new(LINKTYPE_RAW_IPV4, false);
-        cap.push_packet(1_760_000_000, 123_456, pkt.clone());
+        cap.push_packet(1_760_000_000, 123_456, pkt);
 
         let wire = cap.encode_pcap();
-        let dec = PcapCapture::decode_pcap(&wire).expect("valid PCAP");
+        let dec = PcapCapture::decode_pcap(&wire).expect("valid LE PCAP");
         assert_eq!(dec, cap);
 
         let ng = cap.encode_pcapng();
-        assert_eq!(&ng[0..4], &0x0a0d_0d0au32.to_le_bytes());
+        let dec_ng = PcapCapture::decode_pcapng(&ng).expect("valid PCAPNG");
+        assert_eq!(dec_ng, cap);
 
         let tup = dissect_ipv4_packet(&dec.packets[0].data).unwrap();
         assert_eq!(tup.protocol, 6);
         assert_eq!(tup.src_port, 54321);
         assert_eq!(tup.dst_port, 443);
         assert_eq!(tup.dst_ip, [198, 51, 100, 9]);
+    }
+
+    #[test]
+    fn big_endian_and_nanosecond_pcap_roundtrip() {
+        let mut cap = PcapCapture::new(LINKTYPE_ETHERNET, true);
+        cap.push_packet(1_700_000_001, 987_654_321, vec![0xaa, 0xbb, 0xcc, 0xdd]);
+        let wire_be = cap.encode_pcap_be();
+        let dec_be = PcapCapture::decode_pcap(&wire_be).expect("valid BE nanosecond PCAP");
+        assert_eq!(dec_be, cap);
+        assert!(dec_be.nanosecond);
+    }
+
+    #[test]
+    fn ethernet_vlan_qinq_and_port_filtering() {
+        let ip = sample_ipv4_tcp(41000, 8443);
+        let mut eth = Vec::new();
+        eth.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // dst
+        eth.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]); // src
+        eth.extend_from_slice(&0x88a8u16.to_be_bytes()); // outer QinQ
+        eth.extend_from_slice(&100u16.to_be_bytes());    // VLAN 100
+        eth.extend_from_slice(&0x8100u16.to_be_bytes()); // inner 802.1Q
+        eth.extend_from_slice(&200u16.to_be_bytes());    // VLAN 200
+        eth.extend_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+        eth.extend_from_slice(&ip);
+
+        let frame = dissect_ethernet(&eth).unwrap();
+        assert_eq!(frame.vlan_ids, vec![100, 200]);
+        assert_eq!(frame.ethertype, 0x0800);
+        assert_eq!(dissect_ipv4_packet(frame.payload).unwrap().dst_port, 8443);
+
+        let mut cap = PcapCapture::new(LINKTYPE_ETHERNET, false);
+        cap.push_packet(10, 0, eth);
+        assert_eq!(cap.filter_ipv4_dst_port(8443).len(), 1);
+        assert!(cap.filter_ipv4_dst_port(80).is_empty());
+    }
+
+    #[test]
+    fn ipv6_udp_dissection_and_checksum_tamper_detection() {
+        let mut ip6 = vec![0u8; 44];
+        ip6[0] = 0x60; // version 6
+        ip6[6] = 17;   // UDP
+        ip6[23] = 1;   // ::1
+        ip6[24] = 0x20;
+        ip6[25] = 0x01;
+        ip6[40..42].copy_from_slice(&53000u16.to_be_bytes());
+        ip6[42..44].copy_from_slice(&53u16.to_be_bytes());
+        let t6 = dissect_ipv6_packet(&ip6).unwrap();
+        assert_eq!(t6.next_header, 17);
+        assert_eq!(t6.src_port, 53000);
+        assert_eq!(t6.dst_port, 53);
+
+        let mut ip4 = sample_ipv4_tcp(1234, 80);
+        assert!(verify_ipv4_checksum(&ip4));
+        ip4[15] ^= 1;
+        assert!(!verify_ipv4_checksum(&ip4));
+    }
+
+    #[test]
+    fn rejects_truncated_or_corrupt_pcap_and_pcapng_streams() {
+        assert!(PcapCapture::decode_pcap(&[0u8; 10]).is_none());
+        assert!(PcapCapture::decode_pcap(&[0u8; 24]).is_none()); // bad magic
+
+        let mut cap = PcapCapture::new(LINKTYPE_RAW_IPV4, false);
+        cap.push_packet(1, 2, vec![1, 2, 3, 4, 5]);
+        let mut wire = cap.encode_pcap();
+        wire.pop(); // truncate last byte of packet
+        assert!(PcapCapture::decode_pcap(&wire).is_none());
+
+        let mut ng = cap.encode_pcapng();
+        let last = ng.len() - 1;
+        ng[last] ^= 0xff; // corrupt trailing block length
+        assert!(PcapCapture::decode_pcapng(&ng).is_none());
+    }
+
+    #[test]
+    fn rejects_short_or_wrong_version_packets() {
+        assert!(dissect_ethernet(&[0u8; 10]).is_none());
+        assert!(dissect_ipv4_packet(&[0x60; 24]).is_none()); // v6 passed to v4
+        assert!(dissect_ipv4_packet(&[0x44; 24]).is_none()); // IHL=4 (<20)
+        assert!(dissect_ipv6_packet(&[0x45; 44]).is_none()); // v4 passed to v6
+        assert!(dissect_ipv6_packet(&[0x60; 30]).is_none()); // too short
     }
 }
